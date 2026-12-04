@@ -1,3 +1,4 @@
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
@@ -16,9 +17,12 @@ class _GroupDetailScreenState extends State<GroupDetailScreen> {
   final _api = ApiService();
   Map? _group;
   int? _currentUserId;
+  String _currentUserRole = 'MEMBER';
   bool _isLoading = true;
   String? _errorMessage;
   bool _onlyMyTasks = false;
+
+  bool get _isGroupAdmin => _currentUserRole == 'ADMIN';
 
   @override
   void initState() {
@@ -38,10 +42,16 @@ class _GroupDetailScreenState extends State<GroupDetailScreen> {
           if (res is Map && res.containsKey('group')) {
             _group = res['group'];
             _currentUserId = res['currentUserId'];
+            _currentUserRole = res['currentUserRole'] ?? 'MEMBER';
           } else {
             _group = res;
           }
         });
+      }
+    } on DioException catch (e) {
+      if (mounted) {
+        final msg = e.response?.data['message'] ?? e.message;
+        setState(() => _errorMessage = 'Gagal memuat detail kelompok: $msg');
       }
     } catch (e) {
       if (mounted) {
@@ -63,8 +73,15 @@ class _GroupDetailScreenState extends State<GroupDetailScreen> {
     DateTime selectedDeadline = isEdit
         ? DateTime.parse(existingTask['deadline']).toLocal()
         : DateTime.now().add(const Duration(days: 2));
-    int? selectedAssigneeId = isEdit ? existingTask['assigneeId'] : null;
+
     final members = (_group?['members'] as List?) ?? [];
+    int? rawAssigneeId = isEdit ? existingTask['assigneeId'] : null;
+
+    // Pengaman Dropdown: pastikan assigneeId masih terdaftar di members aktif
+    final bool assigneeStillMember =
+        rawAssigneeId != null &&
+        members.any((m) => m['user']['id'] == rawAssigneeId);
+    int? selectedAssigneeId = assigneeStillMember ? rawAssigneeId : null;
 
     showDialog(
       context: context,
@@ -91,8 +108,11 @@ class _GroupDetailScreenState extends State<GroupDetailScreen> {
                 const SizedBox(height: 12),
                 DropdownButtonFormField<int?>(
                   initialValue: selectedAssigneeId,
-                  decoration: const InputDecoration(
+                  decoration: InputDecoration(
                     labelText: 'Penanggung Jawab (PIC)',
+                    helperText: _isGroupAdmin
+                        ? null
+                        : 'Hanya PIC Kelompok yang dapat mengganti PIC',
                   ),
                   items: [
                     const DropdownMenuItem(
@@ -107,8 +127,9 @@ class _GroupDetailScreenState extends State<GroupDetailScreen> {
                       );
                     }),
                   ],
-                  onChanged: (val) =>
-                      setDialogState(() => selectedAssigneeId = val),
+                  onChanged: _isGroupAdmin
+                      ? (val) => setDialogState(() => selectedAssigneeId = val)
+                      : null,
                 ),
                 const SizedBox(height: 12),
                 Row(
@@ -147,24 +168,34 @@ class _GroupDetailScreenState extends State<GroupDetailScreen> {
             ElevatedButton(
               onPressed: () async {
                 if (titleCtrl.text.isEmpty) return;
+                final messenger = ScaffoldMessenger.of(context);
                 Navigator.pop(ctx);
-                if (isEdit) {
-                  await _api.updateTask(existingTask['id'], {
-                    'title': titleCtrl.text.trim(),
-                    'description': descCtrl.text.trim(),
-                    'deadline': selectedDeadline.toIso8601String(),
-                    'assigneeId': selectedAssigneeId,
-                  });
-                } else {
-                  await _api.createTask(
-                    widget.groupId,
-                    titleCtrl.text.trim(),
-                    descCtrl.text.trim(),
-                    selectedDeadline.toIso8601String(),
-                    selectedAssigneeId,
-                  );
+                try {
+                  if (isEdit) {
+                    final payload = <String, dynamic>{
+                      'title': titleCtrl.text.trim(),
+                      'description': descCtrl.text.trim(),
+                      'deadline': selectedDeadline.toIso8601String(),
+                    };
+                    if (_isGroupAdmin) {
+                      payload['assigneeId'] = selectedAssigneeId;
+                    }
+                    await _api.updateTask(existingTask['id'], payload);
+                  } else {
+                    await _api.createTask(
+                      widget.groupId,
+                      titleCtrl.text.trim(),
+                      descCtrl.text.trim(),
+                      selectedDeadline.toIso8601String(),
+                      selectedAssigneeId,
+                    );
+                  }
+                  _loadDetail();
+                } on DioException catch (e) {
+                  final msg =
+                      e.response?.data['message'] ?? 'Gagal menyimpan tugas.';
+                  messenger.showSnackBar(SnackBar(content: Text(msg)));
                 }
-                _loadDetail();
               },
               child: const Text('Simpan'),
             ),
@@ -308,6 +339,17 @@ class _GroupDetailScreenState extends State<GroupDetailScreen> {
     }
   }
 
+  String _statusLabel(String status) {
+    switch (status) {
+      case 'DONE':
+        return 'SELESAI';
+      case 'IN_PROGRESS':
+        return 'PROSES';
+      default:
+        return 'TO DO';
+    }
+  }
+
   Color _deadlineColor(DateTime deadline, String status) {
     if (status == 'DONE') return Colors.grey;
     final diff = deadline.difference(DateTime.now()).inHours;
@@ -373,36 +415,37 @@ class _GroupDetailScreenState extends State<GroupDetailScreen> {
               );
             },
           ),
-          IconButton(
-            tooltip: 'Keluar Kelompok',
-            icon: const Icon(Icons.exit_to_app, color: Colors.redAccent),
-            onPressed: () async {
-              final navigator = Navigator.of(context);
-              final confirm = await showDialog<bool>(
-                context: context,
-                builder: (ctx) => AlertDialog(
-                  title: const Text('Keluar dari Kelompok?'),
-                  content: const Text(
-                    'Kamu dapat bergabung kembali menggunakan kode undangan.',
+          if (!_isGroupAdmin)
+            IconButton(
+              tooltip: 'Keluar Kelompok',
+              icon: const Icon(Icons.exit_to_app, color: Colors.redAccent),
+              onPressed: () async {
+                final navigator = Navigator.of(context);
+                final confirm = await showDialog<bool>(
+                  context: context,
+                  builder: (ctx) => AlertDialog(
+                    title: const Text('Keluar dari Kelompok?'),
+                    content: const Text(
+                      'Tugas yang ditugaskan kepadamu akan dilepas sehingga PIC Kelompok dapat menunjuk pengganti.',
+                    ),
+                    actions: [
+                      TextButton(
+                        onPressed: () => Navigator.pop(ctx, false),
+                        child: const Text('Batal'),
+                      ),
+                      ElevatedButton(
+                        onPressed: () => Navigator.pop(ctx, true),
+                        child: const Text('Keluar'),
+                      ),
+                    ],
                   ),
-                  actions: [
-                    TextButton(
-                      onPressed: () => Navigator.pop(ctx, false),
-                      child: const Text('Batal'),
-                    ),
-                    ElevatedButton(
-                      onPressed: () => Navigator.pop(ctx, true),
-                      child: const Text('Keluar'),
-                    ),
-                  ],
-                ),
-              );
-              if (confirm == true) {
-                await _api.leaveGroup(widget.groupId);
-                navigator.pop();
-              }
-            },
-          ),
+                );
+                if (confirm == true) {
+                  await _api.leaveGroup(widget.groupId);
+                  navigator.pop();
+                }
+              },
+            ),
         ],
       ),
       body: RefreshIndicator(
@@ -417,9 +460,35 @@ class _GroupDetailScreenState extends State<GroupDetailScreen> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      'Mata Kuliah: ${_group!['courseName']}',
-                      style: const TextStyle(fontWeight: FontWeight.bold),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Expanded(
+                          child: Text(
+                            'Mata Kuliah: ${_group!['courseName']}',
+                            style: const TextStyle(fontWeight: FontWeight.bold),
+                          ),
+                        ),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 3,
+                          ),
+                          decoration: BoxDecoration(
+                            color: _isGroupAdmin
+                                ? Colors.indigo
+                                : Colors.grey.shade700,
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Text(
+                            _isGroupAdmin ? 'PIC Kelompok' : 'Anggota',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 11,
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
                     if ((_group!['description'] ?? '')
                         .toString()
@@ -433,10 +502,17 @@ class _GroupDetailScreenState extends State<GroupDetailScreen> {
                     Wrap(
                       spacing: 6,
                       children: members.map((m) {
+                        final isLeader = m['role'] == 'ADMIN';
                         return Chip(
-                          avatar: const Icon(Icons.person, size: 16),
+                          avatar: Icon(
+                            isLeader ? Icons.star : Icons.person,
+                            size: 16,
+                            color: isLeader ? Colors.amber.shade800 : null,
+                          ),
                           label: Text(
-                            m['user']['name'],
+                            isLeader
+                                ? '${m['user']['name']} (PIC)'
+                                : m['user']['name'],
                             style: const TextStyle(fontSize: 12),
                           ),
                           visualDensity: VisualDensity.compact,
@@ -474,26 +550,103 @@ class _GroupDetailScreenState extends State<GroupDetailScreen> {
                   child: Text(
                     _onlyMyTasks
                         ? 'Tidak ada sub-tugas yang ditugaskan kepadamu.'
-                        : 'Belum ada sub-tugas. Tekan tombol + untuk membagi tugas.',
+                        : (_isGroupAdmin
+                              ? 'Belum ada sub-tugas. Tekan tombol + untuk membagi tugas.'
+                              : 'Belum ada sub-tugas dari PIC Kelompok.'),
                   ),
                 ),
               )
             else
               ...tasks.map((t) {
                 final deadline = DateTime.parse(t['deadline']).toLocal();
-                final assigneeName = t['assignee'] != null
+                final hasAssignee = t['assignee'] != null;
+                final assigneeName = hasAssignee
                     ? t['assignee']['name']
-                    : 'Belum ada PIC';
+                    : 'Belum ada PIC (Perlu ditentukan)';
                 final status = t['status'] as String;
-                final commentCount = t['_count']?['comments'] ?? 0;
+                final deleteRequested = t['deleteRequested'] == true;
+                final commentCount = (t['comments'] as List?)?.length ?? 0;
+
+                // Hak akses edit, ubah status, dan hapus
+                final bool isTaskPic = t['assigneeId'] == _currentUserId;
+                final bool canManageTask = _isGroupAdmin || isTaskPic;
 
                 return Card(
                   margin: const EdgeInsets.only(bottom: 10),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(12),
+                    side: deleteRequested
+                        ? const BorderSide(color: Colors.redAccent, width: 1.5)
+                        : BorderSide.none,
+                  ),
                   child: Padding(
                     padding: const EdgeInsets.all(12),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
+                        if (deleteRequested)
+                          Container(
+                            margin: const EdgeInsets.only(bottom: 8),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 6,
+                            ),
+                            decoration: BoxDecoration(
+                              color: Colors.red.shade50,
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: Row(
+                              children: [
+                                const Icon(
+                                  Icons.warning_amber_rounded,
+                                  color: Colors.red,
+                                  size: 18,
+                                ),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: Text(
+                                    _isGroupAdmin
+                                        ? 'PIC Tugas mengajukan penghapusan tugas ini.'
+                                        : 'Menunggu persetujuan hapus dari PIC Kelompok.',
+                                    style: const TextStyle(
+                                      fontSize: 12,
+                                      color: Colors.red,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ),
+                                if (_isGroupAdmin) ...[
+                                  TextButton(
+                                    onPressed: () async {
+                                      await _api.updateTask(t['id'], {
+                                        'deleteRequested': false,
+                                      });
+                                      _loadDetail();
+                                    },
+                                    child: const Text(
+                                      'Tolak',
+                                      style: TextStyle(fontSize: 12),
+                                    ),
+                                  ),
+                                  ElevatedButton(
+                                    style: ElevatedButton.styleFrom(
+                                      backgroundColor: Colors.red,
+                                      foregroundColor: Colors.white,
+                                      visualDensity: VisualDensity.compact,
+                                    ),
+                                    onPressed: () async {
+                                      await _api.deleteTask(t['id']);
+                                      _loadDetail();
+                                    },
+                                    child: const Text(
+                                      'Setujui Hapus',
+                                      style: TextStyle(fontSize: 12),
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
                         Row(
                           children: [
                             Expanded(
@@ -508,60 +661,95 @@ class _GroupDetailScreenState extends State<GroupDetailScreen> {
                                 ),
                               ),
                             ),
-                            DropdownButton<String>(
-                              value: status,
-                              underline: const SizedBox(),
-                              style: TextStyle(
-                                color: _statusColor(status),
-                                fontWeight: FontWeight.bold,
-                                fontSize: 12,
-                              ),
-                              items: const [
-                                DropdownMenuItem(
-                                  value: 'TODO',
-                                  child: Text('TO DO'),
+                            if (canManageTask)
+                              DropdownButton<String>(
+                                value: status,
+                                underline: const SizedBox(),
+                                style: TextStyle(
+                                  color: _statusColor(status),
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 12,
                                 ),
-                                DropdownMenuItem(
-                                  value: 'IN_PROGRESS',
-                                  child: Text('PROSES'),
+                                items: const [
+                                  DropdownMenuItem(
+                                    value: 'TODO',
+                                    child: Text('TO DO'),
+                                  ),
+                                  DropdownMenuItem(
+                                    value: 'IN_PROGRESS',
+                                    child: Text('PROSES'),
+                                  ),
+                                  DropdownMenuItem(
+                                    value: 'DONE',
+                                    child: Text('SELESAI'),
+                                  ),
+                                ],
+                                onChanged: (newStatus) async {
+                                  if (newStatus != null &&
+                                      newStatus != status) {
+                                    await _api.updateTask(t['id'], {
+                                      'status': newStatus,
+                                    });
+                                    _loadDetail();
+                                  }
+                                },
+                              )
+                            else
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 4,
                                 ),
-                                DropdownMenuItem(
-                                  value: 'DONE',
-                                  child: Text('SELESAI'),
+                                decoration: BoxDecoration(
+                                  color: _statusColor(status)
+                                      .withValues(alpha: 0.15),
+                                  borderRadius: BorderRadius.circular(8),
                                 ),
-                              ],
-                              onChanged: (newStatus) async {
-                                if (newStatus != null && newStatus != status) {
-                                  await _api.updateTask(t['id'], {
-                                    'status': newStatus,
-                                  });
-                                  _loadDetail();
-                                }
-                              },
-                            ),
-                            PopupMenuButton<String>(
-                              onSelected: (action) async {
-                                if (action == 'edit') {
-                                  _showTaskFormDialog(existingTask: t);
-                                } else if (action == 'delete') {
-                                  await _api.deleteTask(t['id']);
-                                  _loadDetail();
-                                }
-                              },
-                              itemBuilder: (_) => const [
-                                PopupMenuItem(
-                                  value: 'edit',
-                                  child: Text('Edit Tugas'),
-                                ),
-                                PopupMenuItem(
-                                  value: 'delete',
-                                  child: Text(
-                                    'Hapus Tugas',
-                                    style: TextStyle(color: Colors.red),
+                                child: Text(
+                                  _statusLabel(status),
+                                  style: TextStyle(
+                                    color: _statusColor(status),
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: 11,
                                   ),
                                 ),
-                              ],
-                            ),
+                              ),
+                            if (canManageTask)
+                              PopupMenuButton<String>(
+                                onSelected: (action) async {
+                                  if (action == 'edit') {
+                                    _showTaskFormDialog(existingTask: t);
+                                  } else if (action == 'delete') {
+                                    final messenger = ScaffoldMessenger.of(
+                                      context,
+                                    );
+                                    final res = await _api.deleteTask(t['id']);
+                                    messenger.showSnackBar(
+                                      SnackBar(
+                                        content: Text(
+                                          res['message'] ?? 'Diproses.',
+                                        ),
+                                      ),
+                                    );
+                                    _loadDetail();
+                                  }
+                                },
+                                itemBuilder: (_) => [
+                                  const PopupMenuItem(
+                                    value: 'edit',
+                                    child: Text('Edit Tugas'),
+                                  ),
+                                  PopupMenuItem(
+                                    value: 'delete',
+                                    child: Text(
+                                      _isGroupAdmin
+                                          ? 'Hapus Tugas'
+                                          : 'Ajukan Hapus Tugas',
+                                      style: const TextStyle(color: Colors.red),
+                                    ),
+                                  ),
+                                ],
+                              ),
                           ],
                         ),
                         if ((t['description'] ?? '').toString().isNotEmpty) ...[
@@ -574,15 +762,28 @@ class _GroupDetailScreenState extends State<GroupDetailScreen> {
                         const SizedBox(height: 8),
                         Row(
                           children: [
-                            const Icon(
-                              Icons.person_outline,
+                            Icon(
+                              hasAssignee
+                                  ? Icons.person_outline
+                                  : Icons.person_off_outlined,
                               size: 15,
-                              color: Colors.indigo,
+                              color: hasAssignee ? Colors.indigo : Colors.red,
                             ),
                             const SizedBox(width: 4),
-                            Text(
-                              assigneeName,
-                              style: const TextStyle(fontSize: 12),
+                            Flexible(
+                              child: Text(
+                                assigneeName,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: hasAssignee
+                                      ? Colors.black87
+                                      : Colors.red,
+                                  fontWeight: hasAssignee
+                                      ? FontWeight.normal
+                                      : FontWeight.bold,
+                                ),
+                                overflow: TextOverflow.ellipsis,
+                              ),
                             ),
                             const SizedBox(width: 12),
                             Icon(
@@ -599,7 +800,7 @@ class _GroupDetailScreenState extends State<GroupDetailScreen> {
                                 fontWeight: FontWeight.w600,
                               ),
                             ),
-                            const Spacer(),
+                            const SizedBox(width: 8),
                             TextButton.icon(
                               onPressed: () => _showCommentsSheet(t),
                               icon: const Icon(
@@ -621,11 +822,14 @@ class _GroupDetailScreenState extends State<GroupDetailScreen> {
           ],
         ),
       ),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: () => _showTaskFormDialog(),
-        icon: const Icon(Icons.add_task),
-        label: const Text('Bagi Tugas'),
-      ),
+      // Hanya PIC Kelompok (ADMIN) yang dapat membagi tugas baru
+      floatingActionButton: _isGroupAdmin
+          ? FloatingActionButton.extended(
+              onPressed: () => _showTaskFormDialog(),
+              icon: const Icon(Icons.add_task),
+              label: const Text('Bagi Tugas'),
+            )
+          : null,
     );
   }
 }

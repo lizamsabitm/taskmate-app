@@ -207,7 +207,7 @@ router.get('/groups/:id', authMiddleware, async (req, res) => {
           include: {
             assignee: { select: { id: true, name: true, nim: true } },
             creator: { select: { id: true, name: true } },
-            _count: { select: { comments: true } },
+            comments: { select: { id: true } },
           },
           orderBy: { deadline: 'asc' },
         },
@@ -218,19 +218,68 @@ router.get('/groups/:id', authMiddleware, async (req, res) => {
       return res.status(404).json({ message: 'Kelompok tidak ditemukan.' });
     }
 
-    res.json({ group, currentUserId: req.user.id });
+    const currentMember = group.members.find((m) => m.userId === req.user.id);
+    if (!currentMember) {
+      return res.status(403).json({ message: 'Kamu bukan anggota kelompok ini.' });
+    }
+
+    res.json({
+      group,
+      currentUserId: req.user.id,
+      currentUserRole: currentMember.role,
+    });
   } catch (error) {
     res.status(500).json({ message: 'Gagal mengambil detail kelompok.', error: error.message });
   }
 });
 
-// Keluar dari kelompok
+// Keluar dari kelompok + otomatis lepas PIC tugas miliknya
 router.delete('/groups/:id/leave', authMiddleware, async (req, res) => {
   try {
     const groupId = parseInt(req.params.id);
+
+    const membership = await prisma.groupMember.findUnique({
+      where: { userId_groupId: { userId: req.user.id, groupId } },
+      include: { group: true },
+    });
+
+    if (!membership) {
+      return res.status(404).json({ message: 'Keanggotaan tidak ditemukan.' });
+    }
+
+    if (membership.role === 'ADMIN') {
+      return res.status(403).json({
+        message: 'PIC Kelompok (Pembuat) tidak dapat keluar dari kelompok.',
+      });
+    }
+
+    // 1. Lepas PIC (set assigneeId menjadi null) pada semua tugas miliknya di grup ini
+    const affectedTasks = await prisma.task.updateMany({
+      where: { groupId, assigneeId: req.user.id },
+      data: { assigneeId: null },
+    });
+
+    // 2. Hapus keanggotaan dari grup
     await prisma.groupMember.delete({
       where: { userId_groupId: { userId: req.user.id, groupId } },
     });
+
+    // 3. Beri tahu PIC Kelompok (ADMIN) jika ada tugas yang kehilangan PIC
+    if (affectedTasks.count > 0) {
+      const adminMember = await prisma.groupMember.findFirst({
+        where: { groupId, role: 'ADMIN' },
+      });
+      if (adminMember) {
+        await prisma.notification.create({
+          data: {
+            userId: adminMember.userId,
+            title: 'Anggota Keluar & Tugas Tanpa PIC',
+            message: `${req.user.name} keluar dari kelompok "${membership.group.name}". Ada ${affectedTasks.count} sub-tugas yang kini belum memiliki PIC.`,
+          },
+        });
+      }
+    }
+
     res.json({ message: 'Berhasil keluar dari kelompok.' });
   } catch (error) {
     res.status(500).json({ message: 'Gagal keluar dari kelompok.', error: error.message });
@@ -241,10 +290,20 @@ router.delete('/groups/:id/leave', authMiddleware, async (req, res) => {
 // 3. MANAJEMEN SUB-TUGAS & KOMENTAR
 // ==========================================
 
+// Hanya PIC Kelompok (ADMIN) yang boleh membuat & membagi tugas
 router.post('/groups/:id/tasks', authMiddleware, async (req, res) => {
   try {
     const groupId = parseInt(req.params.id);
     const { title, description, deadline, assigneeId } = req.body;
+
+    const membership = await prisma.groupMember.findUnique({
+      where: { userId_groupId: { userId: req.user.id, groupId } },
+    });
+    if (!membership || membership.role !== 'ADMIN') {
+      return res.status(403).json({
+        message: 'Hanya PIC Kelompok (pembuat kelompok) yang dapat membagi tugas.',
+      });
+    }
 
     if (!title || !deadline) {
       return res.status(400).json({ message: 'Judul tugas dan deadline wajib diisi.' });
@@ -265,7 +324,6 @@ router.post('/groups/:id/tasks', authMiddleware, async (req, res) => {
       },
     });
 
-    // Kirim notifikasi langsung jika tugas ditugaskan ke orang lain
     if (task.assigneeId && task.assigneeId !== req.user.id) {
       await prisma.notification.create({
         data: {
@@ -282,17 +340,44 @@ router.post('/groups/:id/tasks', authMiddleware, async (req, res) => {
   }
 });
 
+// Edit & Ubah Status: Hanya PIC Tugas atau PIC Kelompok (ADMIN)
 router.patch('/tasks/:taskId', authMiddleware, async (req, res) => {
   try {
     const taskId = parseInt(req.params.taskId);
-    const { status, assigneeId, title, description, deadline } = req.body;
+    const { status, assigneeId, title, description, deadline, deleteRequested } = req.body;
+
+    const existingTask = await prisma.task.findUnique({
+      where: { id: taskId },
+      include: { group: { include: { members: true } } },
+    });
+
+    if (!existingTask) {
+      return res.status(404).json({ message: 'Tugas tidak ditemukan.' });
+    }
+
+    const member = existingTask.group.members.find((m) => m.userId === req.user.id);
+    const isGroupAdmin = member?.role === 'ADMIN';
+    const isTaskPic = existingTask.assigneeId === req.user.id;
+
+    if (!isGroupAdmin && !isTaskPic) {
+      return res.status(403).json({
+        message: 'Hanya PIC Tugas atau PIC Kelompok yang dapat mengubah tugas ini.',
+      });
+    }
 
     const updateData = {};
     if (status) updateData.status = status;
-    if (assigneeId !== undefined) updateData.assigneeId = assigneeId ? parseInt(assigneeId) : null;
     if (title) updateData.title = title;
     if (description !== undefined) updateData.description = description;
     if (deadline) updateData.deadline = new Date(deadline);
+    if (deleteRequested !== undefined && isGroupAdmin) {
+      updateData.deleteRequested = Boolean(deleteRequested);
+    }
+
+    // Hanya PIC Kelompok yang bisa mengganti penanggung jawab (PIC) tugas
+    if (assigneeId !== undefined && isGroupAdmin) {
+      updateData.assigneeId = assigneeId ? parseInt(assigneeId) : null;
+    }
 
     const task = await prisma.task.update({
       where: { id: taskId },
@@ -308,13 +393,57 @@ router.patch('/tasks/:taskId', authMiddleware, async (req, res) => {
   }
 });
 
+// Hapus Tugas: Langsung hapus jika PIC Kelompok; Ajukan persetujuan jika PIC Tugas
 router.delete('/tasks/:taskId', authMiddleware, async (req, res) => {
   try {
     const taskId = parseInt(req.params.taskId);
-    await prisma.task.delete({ where: { id: taskId } });
-    res.json({ message: 'Tugas berhasil dihapus.' });
+
+    const existingTask = await prisma.task.findUnique({
+      where: { id: taskId },
+      include: { group: { include: { members: true } } },
+    });
+
+    if (!existingTask) {
+      return res.status(404).json({ message: 'Tugas tidak ditemukan.' });
+    }
+
+    const member = existingTask.group.members.find((m) => m.userId === req.user.id);
+    const isGroupAdmin = member?.role === 'ADMIN';
+    const isTaskPic = existingTask.assigneeId === req.user.id;
+
+    if (!isGroupAdmin && !isTaskPic) {
+      return res.status(403).json({
+        message: 'Kamu tidak memiliki hak akses untuk menghapus tugas ini.',
+      });
+    }
+
+    if (isGroupAdmin) {
+      await prisma.task.delete({ where: { id: taskId } });
+      return res.json({ deleted: true, message: 'Tugas berhasil dihapus oleh PIC Kelompok.' });
+    } else {
+      await prisma.task.update({
+        where: { id: taskId },
+        data: { deleteRequested: true },
+      });
+
+      const adminMember = existingTask.group.members.find((m) => m.role === 'ADMIN');
+      if (adminMember) {
+        await prisma.notification.create({
+          data: {
+            userId: adminMember.userId,
+            title: 'Permintaan Hapus Sub-Tugas',
+            message: `${req.user.name} meminta persetujuan untuk menghapus tugas "${existingTask.title}" di kelompok ${existingTask.group.name}.`,
+          },
+        });
+      }
+
+      return res.json({
+        deleted: false,
+        message: 'Permintaan hapus dikirim ke PIC Kelompok untuk disetujui.',
+      });
+    }
   } catch (error) {
-    res.status(500).json({ message: 'Gagal menghapus tugas.', error: error.message });
+    res.status(500).json({ message: 'Gagal memproses penghapusan tugas.', error: error.message });
   }
 });
 
@@ -391,7 +520,6 @@ router.patch('/notifications/read-all', authMiddleware, async (req, res) => {
   }
 });
 
-// Trigger manual pengecekan pengingat deadline (berguna untuk pengujian)
 router.post('/notifications/check-deadlines', authMiddleware, async (req, res) => {
   await checkDeadlinesAndNotify();
   res.json({ message: 'Pengecekan deadline selesai dijalankan.' });

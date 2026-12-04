@@ -65,6 +65,7 @@ model Task {
   title       String
   description String?
   status      TaskStatus    @default(TODO)
+  deleteRequested Boolean       @default(false)
   deadline    DateTime
   groupId     Int
   assigneeId  Int?

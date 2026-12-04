@@ -127,7 +127,8 @@ class ApiService {
   }
 
   Future deleteTask(int taskId) async {
-    await _dio.delete('/tasks/$taskId');
+    final res = await _dio.delete('/tasks/$taskId');
+    return Map.from(res.data);
   }
 
   Future getTaskComments(int taskId) async {
