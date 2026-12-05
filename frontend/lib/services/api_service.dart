@@ -1,8 +1,11 @@
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class ApiService {
-  static const String baseUrl = 'http://localhost:3000/api';
+  static const String baseUrl = kIsWeb
+      ? 'http://localhost:3000/api'
+      : 'http://192.168.18.21:3000/api';
   late final Dio _dio;
 
   ApiService() {
